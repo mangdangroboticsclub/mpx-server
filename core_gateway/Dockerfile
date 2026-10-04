@@ -10,6 +10,14 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py ./
+COPY robots.py ./
+COPY checkout.py ./
+COPY marketplace.py ./
+COPY fx.py ./
+COPY test_marketplace.py ./
+COPY robot_rpc.py ./
+COPY test_robot_rpc.py ./
+COPY test_rpc_auth.py ./
 COPY config.py ./
 COPY crypto.py ./
 COPY protocol ./protocol
