@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
+import asyncio
+import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+import asyncpg
+import httpx
+import jwt as pyjwt
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from google.cloud import storage as gcs_storage
 
@@ -28,6 +36,72 @@ logging.basicConfig(
 logger = logging.getLogger("core_gateway")
 
 # ---------------------------------------------------------------------------
+# Global pool / client references
+# ---------------------------------------------------------------------------
+pg_pool: asyncpg.Pool | None = None
+gcs_client: gcs_storage.Client | None = None
+
+
+async def get_pg_pool() -> asyncpg.Pool:
+    global pg_pool
+    if pg_pool is None:
+        pg_pool = await asyncpg.create_pool(
+            host=db_settings.host,
+            port=db_settings.port,
+            user=db_settings.user,
+            password=db_settings.password,
+            database=db_settings.db_name,
+            min_size=1,
+            max_size=5,
+        )
+    return pg_pool
+
+
+def get_gcs_client() -> gcs_storage.Client:
+    global gcs_client
+    if gcs_client is None:
+        gcs_client = gcs_storage.Client(
+            project="openclaw-dev",
+            client_options={"api_endpoint": storage_settings.endpoint},
+        )
+    return gcs_client
+
+
+# ---------------------------------------------------------------------------
+# Helper: verify pbkdf2_sha256 hash
+# ---------------------------------------------------------------------------
+def make_pbkdf2_sha256(password: str) -> str:
+    """Hash a password using pbkdf2_sha256 and return the stored hash format."""
+    import os as _os
+    algorithm = "pbkdf2_sha256"
+    iterations = 100000
+    salt = _os.urandom(16).hex()
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations,
+    )
+    return f"{algorithm}${iterations}${salt}${digest.hex()}"
+
+
+def verify_pbkdf2_sha256(password: str, stored_hash: str) -> bool:
+    """Verify a password against a pbkdf2_sha256 hash string.
+
+    Expected hash format::
+        pbkdf2_sha256$iterations$salt$hex_digest
+    """
+    try:
+        algorithm, iterations_str, salt, expected_hex = stored_hash.split("$", 3)
+    except ValueError:
+        return False
+    if algorithm != "pbkdf2_sha256":
+        return False
+    iterations = int(iterations_str)
+    actual = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations,
+    )
+    return hmac.compare_digest(actual.hex(), expected_hex)
+
+
+# ---------------------------------------------------------------------------
 # App lifecycle
 # ---------------------------------------------------------------------------
 @asynccontextmanager
@@ -41,7 +115,14 @@ async def lifespan(app: FastAPI):
     init_fx(get_pg_pool)
     await load_keys_from_db(pool)
     yield
-    logger.info("Core gateway shut down")
+    logger.info("Shutting down core gateway...")
+    global pg_pool, gcs_client
+    if pg_pool is not None:
+        await pg_pool.close()
+        pg_pool = None
+    if gcs_client is not None:
+        gcs_client = None
+    await shutdown_client()
 
 
 app = FastAPI(title="MPX Chat Ingress Gateway", version="2.0.0", lifespan=lifespan)
@@ -869,9 +950,12 @@ end""".strip(),
 # ===========================================================================
 # WebSocket — Encrypted Binary Frame Ingress
 # ===========================================================================
+# Shared WebSocket handler — both / and /v1/chat/ingress point here
+# because the ESP32 firmware connects to the root path by default.
+# ===========================================================================
 
-@app.websocket("/v1/chat/ingress")
-async def chat_ingress(socket: WebSocket) -> None:
+
+async def _handle_ingress(socket: WebSocket) -> None:
     """Encrypted binary-frame chat ingress for MPX robots.
 
     Protocol (Comm.md §2–§6):
@@ -880,67 +964,73 @@ async def chat_ingress(socket: WebSocket) -> None:
       - Upstream JSON: {"type":"user_chat_input","text":"..."}
       - Downstream JSON: {"type":"chat_reply","text":"...","actions":[...]}
 
-    The ESP32 WebSocket client starts ``recv()`` immediately on connect
-    with a short timeout.  To prevent the connection from dying during
-    idle periods (no user input), a background keep-alive task sends
-    lightweight encrypted frames every 3 seconds.
+    Uses a **single** ``async for`` loop to receive all frames.  The first
+    valid frame establishes the robot's identity (UUID + AES key); subsequent
+    frames are processed uniformly.
     """
     await socket.accept()
 
     robot_uuid: bytes | None = None
     robot_uuid_str: str | None = None
-    _keepalive_task: asyncio.Task | None = None
+    key: bytes | None = None
 
     try:
-        # ── Wait for the first frame to discover the robot's UUID ──
         async for message in socket.iter_bytes():
             result = decrypt_frame(message)
             if result is None:
-                logger.warning("Auth failure — dropping connection")
-                await socket.close(code=1008, reason="Auth failure")
-                return
+                if robot_uuid is None:
+                    # First frame must authenticate
+                    logger.warning("Auth failure — dropping connection")
+                    await socket.close(code=1008, reason="Auth failure")
+                    return
+                # Subsequent decryption failures are silently skipped
+                continue
 
-            robot_uuid, plaintext = result
-            robot_uuid_str = robot_uuid.decode("utf-8", errors="replace")
+            frame_uuid, iv, plaintext = result
 
-            key = lookup_key_by_uuid(robot_uuid)
-            if key is None:
-                logger.warning("No key for %s — dropping", robot_uuid_str)
-                await socket.close(code=1008, reason="Unknown robot")
-                return
+            # ── First valid frame — discover robot identity ──────
+            if robot_uuid is None:
+                robot_uuid = frame_uuid
+                robot_uuid_str = robot_uuid.decode("utf-8", errors="replace").rstrip("\x00")
 
-            logger.info("Robot %s connected", robot_uuid_str)
+                key = lookup_key_by_uuid(robot_uuid)
+                if key is None:
+                    logger.warning("No key for %s — dropping", robot_uuid_str)
+                    await socket.close(code=1008, reason="Unknown robot")
+                    return
 
-            # ── Start keep-alive background task ─────────────────
-            async def _keepalive():
-                """Send an encrypted empty frame every 3 s to keep
-                the ESP32's recv() from timing out."""
-                ka_payload = ChatReply(
-                    text="", actions=[GaitAction(gait="none", param=0)],
-                ).model_dump_json().encode("utf-8")
-                while True:
-                    await asyncio.sleep(3)
-                    try:
-                        frame = build_downstream_frame(robot_uuid, key, ka_payload)
-                        await socket.send_bytes(frame)
-                    except Exception:
-                        break
+                logger.info("Robot %s connected", robot_uuid_str)
 
-            _keepalive_task = asyncio.create_task(_keepalive())
+                # ── Register for capability RPC ──────────────────
+                # The robot dials us, so this socket is the only way to reach
+                # it. Hand robot_rpc a closure that encrypts and pushes JSON
+                # down this specific connection; it is unregistered in the
+                # finally block below when the socket goes away.
+                _uuid_bytes = robot_uuid
+                _key = key
 
-            # ── Process the first message ────────────────────────
-            await _process_chat_frame(socket, robot_uuid, robot_uuid_str, key, plaintext)
+                async def _send_downstream(payload: dict) -> None:
+                    frame = build_downstream_frame(
+                        _uuid_bytes, _key, json.dumps(payload).encode("utf-8"),
+                    )
+                    await socket.send_bytes(frame)
 
-            # ── Continue receiving subsequent frames ─────────────
-            async for message in socket.iter_bytes():
-                result = decrypt_frame(message)
-                if result is None:
-                    continue
-                _, plaintext = result
-                await _process_chat_frame(socket, robot_uuid, robot_uuid_str, key, plaintext)
+                robot_rpc.register_robot(robot_uuid_str, _send_downstream)
 
-            # If we exit the for-loop the connection was closed
-            break
+                # ── Check for queued reply from previous session ─
+                queued_reply = await _check_pending_reply(
+                    robot_uuid_str, key, robot_uuid, socket,
+                )
+                if queued_reply is not None:
+                    logger.info(
+                        "Delivered queued reply to %s, awaiting next message",
+                        robot_uuid_str,
+                    )
+
+            # ── Process every frame (chat, Lua output, etc.) ─────
+            await _process_chat_frame(
+                socket, robot_uuid, robot_uuid_str, key, iv, plaintext,
+            )
 
     except WebSocketDisconnect:
         logger.info("Robot %s disconnected", robot_uuid_str or "unknown")
@@ -951,8 +1041,63 @@ async def chat_ingress(socket: WebSocket) -> None:
         except Exception:
             pass
     finally:
-        if _keepalive_task is not None:
-            _keepalive_task.cancel()
+        # Always unregister, on every exit path. A stale entry would make
+        # /rpc report the robot as connected and then hang until timeout on
+        # a socket that is already closed.
+        if robot_uuid_str is not None:
+            robot_rpc.unregister_robot(robot_uuid_str)
+
+
+# Both paths handled by the same logic — the ESP32 firmware may
+# connect to "/" (default) or "/v1/chat/ingress".
+
+@app.websocket("/")
+async def chat_ingress_root(socket: WebSocket) -> None:
+    await _handle_ingress(socket)
+
+
+@app.websocket("/v1/chat/ingress")
+async def chat_ingress(socket: WebSocket) -> None:
+    await _handle_ingress(socket)
+
+
+async def _check_pending_reply(
+    robot_uuid_str: str,
+    key: bytes,
+    robot_uuid: bytes,
+    socket: WebSocket,
+) -> dict | None:
+    """Check the bridge for a queued reply from a previous session.
+
+    Returns the reply dict if one was found and sent, None otherwise.
+    """
+    try:
+        from config import openclaw_settings
+        base = openclaw_settings.base_url.rstrip("/")
+        url = f"{base}/v1/pending/{robot_uuid_str}"
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url)
+            if resp.status_code == 200:
+                reply_data = resp.json()
+                if isinstance(reply_data, dict) and "type" in reply_data:
+                    import os
+                    fresh_iv = os.urandom(12)
+                    reply_json = json.dumps(reply_data)
+                    frame = build_downstream_frame_with_iv(
+                        robot_uuid, key, fresh_iv, reply_json.encode(),
+                    )
+                    await socket.send_bytes(frame)
+                    logger.info(
+                        "Sent queued reply to %s: %.80s",
+                        robot_uuid_str,
+                        reply_data.get("text", "")[:80],
+                    )
+                    return reply_data
+    except (httpx.RequestError, Exception) as exc:
+        logger.debug(
+            "Pending reply check for %s: %s", robot_uuid_str, exc,
+        )
+    return None
 
 
 async def _process_chat_frame(
@@ -960,35 +1105,79 @@ async def _process_chat_frame(
     robot_uuid: bytes,
     robot_uuid_str: str,
     key: bytes,
+    iv: bytes,
     plaintext: bytes,
 ) -> None:
-    """Decode, persist, echo, and encrypt-reply to one chat frame."""
+    """Decrypt, route to OpenClaw via streaming, encrypt and send each message.
+
+    For multi-step tasks, OpenClaw may return multiple frames:
+      1. Zero or more ``step`` frames (intermediate progress)
+      2. One ``chat_reply`` frame (final response with Lua commands)
+    Each frame is encrypted independently with a fresh IV.
+    """
     try:
         data = json.loads(plaintext)
     except json.JSONDecodeError:
         logger.warning("Non-JSON plaintext from %s", robot_uuid_str)
         return
 
-    if data.get("type") != "user_chat_input":
-        logger.debug("Ignoring non-chat frame type=%s", data.get("type"))
+    msg_type = data.get("type")
+    session_id = data.get("session_id", "")
+
+    # ── Capability RPC reply? ────────────────────────────────────
+    # Must come before every other branch. The firmware echoes Lua output back
+    # as a user_chat_input carrying the session_id it was given, so without
+    # this check every $robot.gait() call would also land in the agent's
+    # conversation as though a human had typed "LUA: ok".
+    if robot_rpc.try_resolve(session_id, data.get("text", "")):
+        return
+
+    # ── session_reset: forward to OpenClaw, discard context ──────
+    if msg_type == "session_reset":
+        logger.info("Session reset for %s (session=%s)", robot_uuid_str, session_id)
+        reply_json = await openclaw_process(data, robot_uuid_str)
+        frame = build_downstream_frame_with_iv(robot_uuid, key, iv, reply_json.encode("utf-8"))
+        await socket.send_bytes(frame)
+        return
+
+    # ── Only handle user_chat_input ──────────────────────────────
+    if msg_type != "user_chat_input":
+        # ── Forward any non-chat frame as Lua output to the agent ──
+        lua_text = data.get("text", "")
+        lua_session = data.get("session_id", "")
+        if lua_text:
+            logger.info(
+                "Lua output from %s (type=%s, session=%s): %.120s",
+                robot_uuid_str, msg_type, lua_session, lua_text,
+            )
+            await send_lua_output(robot_uuid_str, lua_text, lua_session)
+        else:
+            logger.debug(
+                "Ignoring non-chat frame type=%s (no text) from %s",
+                msg_type, robot_uuid_str,
+            )
         return
 
     user_text = data.get("text", "").strip()
     if not user_text:
         return
 
-    logger.info("Chat from %s: %.120s", robot_uuid_str, user_text)
-
-    # ── Echo reply (cognitive agent not yet available) ──────────
-    reply_text = f"Echo from server: you said '{user_text}'"
-
-    downstream = ChatReply(
-        text=reply_text,
-        actions=[GaitAction(gait="none", param=0)],
+    logger.info(
+        "Chat from %s (session=%s): %.120s",
+        robot_uuid_str, session_id, user_text,
     )
-    downstream_bytes = downstream.model_dump_json().encode("utf-8")
 
-    # ── Encrypt and send reply ──────────────────────────────────
-    frame = build_downstream_frame(robot_uuid, key, downstream_bytes)
-    await socket.send_bytes(frame)
-    logger.info("Replied to %s: %.120s", robot_uuid_str, reply_text)
+    # ── Call OpenClaw agent — streaming ──────────────────────────
+    async for downstream_msg in openclaw_process_stream(data, robot_uuid_str):
+        # Each message gets its own IV (step streaming uses fresh per-frame IVs)
+        payload_bytes = json.dumps(downstream_msg).encode("utf-8")
+        frame = build_downstream_frame(robot_uuid, key, payload_bytes)
+        await socket.send_bytes(frame)
+        logger.debug(
+            "Sent downstream %s to %s: %.80s",
+            downstream_msg.get("type", "?"),
+            robot_uuid_str,
+            str(downstream_msg.get("text", ""))[:80],
+        )
+
+    logger.info("Streaming reply complete for %s", robot_uuid_str)

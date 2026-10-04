@@ -20,6 +20,7 @@ COPY test_robot_rpc.py ./
 COPY test_rpc_auth.py ./
 COPY config.py ./
 COPY crypto.py ./
+COPY openclaw.py ./
 COPY protocol ./protocol
 COPY entrypoint.sh ./
 RUN chmod +x ./entrypoint.sh

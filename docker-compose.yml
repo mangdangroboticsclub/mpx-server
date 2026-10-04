@@ -2,6 +2,7 @@ services:
   core_gateway:
     build:
       context: ./core_gateway
+    container_name: gcp-cloudrun-core-gateway
     environment:
       CORE_GATEWAY_HOST: ${CORE_GATEWAY_HOST:-0.0.0.0}
       CORE_GATEWAY_PORT: ${CORE_GATEWAY_PORT:-8080}
@@ -10,10 +11,56 @@ services:
       MPX_DEV_AES_KEY_HEX: ${MPX_DEV_AES_KEY_HEX:-0000000000000000000000000000000000000000000000000000000000000001}
       # Dev robot UUID (exactly 16 bytes) — matches APP_ROBOT_UUID in robot firmware
       MPX_DEV_ROBOT_UUID: ${MPX_DEV_ROBOT_UUID:-MPX-DOG-01}
+      # OpenClaw autonomous agent connection → routed via openclaw-bridge
+      MPX_RPC_SERVICE_TOKEN: ${MPX_RPC_SERVICE_TOKEN:-}
+      MPX_RPC_SERVICE_TOKEN: ${MPX_RPC_SERVICE_TOKEN:-}
+      OPENCLAW_BASE_URL: ${OPENCLAW_BASE_URL:-http://openclaw-bridge:9090}
+      OPENCLAW_API_KEY: ${OPENCLAW_API_KEY:-}
+      OPENCLAW_TIMEOUT: ${OPENCLAW_TIMEOUT:-600.0}
+      OPENCLAW_MAX_RETRIES: ${OPENCLAW_MAX_RETRIES:-2}
+
+      # -- DB CREDENTIALS POINTER --
+      DB_HOST: cloudsql-postgres
+      DB_PORT: 5432
+      DB_USER: mpx_admin
+      DB_PASSWORD: mpx_secret_dev_password
+      DB_NAME: mpx_marketplace_prod
+      JWT_SECRET: mpx_super_secret_jwt_key_2026
+
+      # -- UNIFIED STORAGE PARAMETERS --
+      GCS_ENDPOINT: http://cloudstorage-emulator:4443
+      GCS_BUCKET: mpx-marketplace-artifacts
     ports:
       - "8080:8080"
     restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp
+    depends_on:
+      - openclaw-bridge
+    networks:
+      - mpx-gcp-mesh
 
+  openclaw-bridge:
+    build:
+      context: ./openclaw-bridge
+    container_name: gcp-cloudrun-openclaw-bridge
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      BRIDGE_HOST: "0.0.0.0"
+      BRIDGE_PORT: "9090"
+      # Where to forward processed chat messages.
+      # For Docker-to-host access, use host.docker.internal on Docker Desktop;
+      # on Linux, set COGNITIVE_AGENT_URL to the host LAN IP, e.g.:
+      #   COGNITIVE_AGENT_URL=http://10.170.0.3:19090/v1/chat/process
+      COGNITIVE_AGENT_URL: ${COGNITIVE_AGENT_URL:-http://host.docker.internal:19090/v1/chat/process}
+      BRIDGE_TIMEOUT: "${BRIDGE_TIMEOUT:-600.0}"
+      BRIDGE_MAX_RETRIES: "2"
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+    networks:
+      - mpx-gcp-mesh
+
+networks:
+  mpx-gcp-mesh:
+    external:
+      name: mpx-shared-mesh
